@@ -1,0 +1,377 @@
+From 95b9f0a33fdefd1fd47cd364a3588482992cecf6 Mon Sep 17 00:00:00 2001
+From: Matthew Schwartz <matthew.schwartz@linux.dev>
+Date: Tue, 17 Nov 2026 16:33:47 -0800
+Subject: [PATCH] Add liftoff_layer_set_allowed_planes
+
+A layer can need plane state the library doesn't know about, such as
+a color pipeline with a matrix. Only some planes can provide it, and
+nothing in the layer's properties tells them apart, so the library
+maps the layer to a plane that cannot and the compositor has to give
+up on the whole frame.
+
+Let the user list the planes a layer may be mapped to.
+
+References: https://gitlab.freedesktop.org/emersion/libliftoff/-/issues/85
+---
+ alloc.c              | 11 ++++++++-
+ include/libliftoff.h | 17 +++++++++++++
+ include/private.h    | 10 +++++++-
+ layer.c              | 48 +++++++++++++++++++++++++++++++++++++
+ test/meson.build     |  5 ++++
+ test/test_alloc.c    | 56 ++++++++++++++++++++++++++++++++++++++++++-
+ test/test_dynamic.c  | 57 ++++++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 201 insertions(+), 3 deletions(-)
+
+diff --git a/alloc.c b/alloc.c
+index 1a59841..891525b 100644
+--- a/alloc.c
++++ b/alloc.c
+@@ -343,6 +343,14 @@ check_layer_plane_compatible(struct alloc_step *step,
+ 		return false;
+ 	}
+ 
++	if (!layer_is_plane_allowed(layer, plane)) {
++		liftoff_log(LIFTOFF_DEBUG,
++			    "%s Layer %p -> plane %"PRIu32": "
++			    "plane not allowed",
++			    step->log_prefix, (void *)layer, plane->id);
++		return false;
++	}
++
+ 	zpos_prop = layer_get_core_property(layer, LIFTOFF_PROP_ZPOS);
+ 	if (zpos_prop != NULL) {
+ 		if ((int)zpos_prop->value > step->last_layer_zpos &&
+@@ -658,7 +666,8 @@ layer_needs_realloc(struct liftoff_layer *layer, struct liftoff_output *output)
+ 
+ 	if (layer->changed) {
+ 		liftoff_log(LIFTOFF_DEBUG, "Cannot re-use previous allocation: "
+-			    "layer property added or force composition changed");
++			    "layer property added, force composition or "
++			    "allowed planes changed");
+ 		return true;
+ 	}
+ 
+diff --git a/include/libliftoff.h b/include/libliftoff.h
+index bb13713..03378ab 100644
+--- a/include/libliftoff.h
++++ b/include/libliftoff.h
+@@ -172,6 +172,23 @@ liftoff_layer_unset_property(struct liftoff_layer *layer, const char *name);
+ void
+ liftoff_layer_set_fb_composited(struct liftoff_layer *layer);
+ 
++/**
++ * Restrict the planes this layer can be mapped to.
++ *
++ * The layer will only be mapped to one of the planes listed by object ID. IDs
++ * which don't match any plane are ignored. The list is copied. A length of
++ * zero removes the restriction, in which case plane_ids may be NULL. To keep
++ * a layer off all planes, use liftoff_layer_set_fb_composited() instead.
++ *
++ * This can be used when a layer needs plane state the library doesn't know
++ * about, such as a color pipeline, which only some planes can provide.
++ *
++ * Zero is returned on success, negative errno on error.
++ */
++int
++liftoff_layer_set_allowed_planes(struct liftoff_layer *layer,
++				 const uint32_t *plane_ids, size_t len);
++
+ /**
+  * Check whether this layer needs composition.
+  *
+diff --git a/include/private.h b/include/private.h
+index 14839e9..de98a29 100644
+--- a/include/private.h
++++ b/include/private.h
+@@ -72,13 +72,17 @@ struct liftoff_layer {
+ 
+ 	bool force_composition; /* FB needs to be composited */
+ 
++	/* Plane IDs this layer is restricted to, unrestricted when empty */
++	uint32_t *allowed_planes;
++	size_t allowed_planes_len;
++
+ 	struct liftoff_plane *plane;
+ 
+ 	/* Array of plane IDs with a length of liftoff_device.planes_cap */
+ 	uint32_t *candidate_planes;
+ 
+ 	int current_priority, pending_priority;
+-	/* prop added or force_composition changed */
++	/* prop added, force_composition or allowed planes changed */
+ 	bool changed;
+ 	drmModeFB2 fb_info, prev_fb_info; /* cached FB info */
+ };
+@@ -150,6 +154,10 @@ layer_reset_candidate_planes(struct liftoff_layer *layer);
+ bool
+ layer_is_visible(struct liftoff_layer *layer);
+ 
++bool
++layer_is_plane_allowed(struct liftoff_layer *layer,
++		       struct liftoff_plane *plane);
++
+ int
+ layer_cache_fb_info(struct liftoff_layer *layer);
+ 
+diff --git a/layer.c b/layer.c
+index 54a0b15..ade673f 100644
+--- a/layer.c
++++ b/layer.c
+@@ -48,6 +48,7 @@ liftoff_layer_destroy(struct liftoff_layer *layer)
+ 		layer->output->composition_layer = NULL;
+ 	}
+ 	free(layer->props);
++	free(layer->allowed_planes);
+ 	free(layer->candidate_planes);
+ 	liftoff_list_remove(&layer->link);
+ 	free(layer);
+@@ -172,6 +173,53 @@ liftoff_layer_set_fb_composited(struct liftoff_layer *layer)
+ 	layer->changed = true;
+ }
+ 
++int
++liftoff_layer_set_allowed_planes(struct liftoff_layer *layer,
++				 const uint32_t *plane_ids, size_t len)
++{
++	uint32_t *allowed_planes;
++
++	if (len == layer->allowed_planes_len &&
++	    (len == 0 || memcmp(layer->allowed_planes, plane_ids,
++				len * sizeof(plane_ids[0])) == 0)) {
++		return 0;
++	}
++
++	allowed_planes = NULL;
++	if (len > 0) {
++		allowed_planes = calloc(len, sizeof(allowed_planes[0]));
++		if (allowed_planes == NULL) {
++			liftoff_log_errno(LIFTOFF_ERROR, "calloc");
++			return -ENOMEM;
++		}
++		memcpy(allowed_planes, plane_ids, len * sizeof(plane_ids[0]));
++	}
++
++	free(layer->allowed_planes);
++	layer->allowed_planes = allowed_planes;
++	layer->allowed_planes_len = len;
++	layer->changed = true;
++	return 0;
++}
++
++bool
++layer_is_plane_allowed(struct liftoff_layer *layer, struct liftoff_plane *plane)
++{
++	size_t i;
++
++	if (layer->allowed_planes_len == 0) {
++		return true;
++	}
++
++	for (i = 0; i < layer->allowed_planes_len; i++) {
++		if (layer->allowed_planes[i] == plane->id) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ struct liftoff_plane *
+ liftoff_layer_get_plane(struct liftoff_layer *layer)
+ {
+diff --git a/test/meson.build b/test/meson.build
+index 1b22bef..5602c10 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -32,6 +32,8 @@ tests = {
+ 		'simple-1x',
+ 		'simple-1x-fail',
+ 		'simple-3x',
++		'allowed-planes',
++		'allowed-planes-fail',
+ 		'zpos-2x-fail',
+ 		'zpos-3x',
+ 		'zpos-3x-intersect-fail',
+@@ -69,6 +71,9 @@ tests = {
+ 		'unset-alpha-to-transparent',
+ 		'change-in-fence-fd',
+ 		'change-fb-damage-clips',
++		'same-allowed-planes',
++		'change-allowed-planes',
++		'disallow-allowed-plane',
+ 	],
+ 	'priority': [
+ 		'basic',
+diff --git a/test/test_alloc.c b/test/test_alloc.c
+index 06c48b7..755f37a 100644
+--- a/test/test_alloc.c
++++ b/test/test_alloc.c
+@@ -39,7 +39,9 @@ struct test_prop {
+ /* This structure describes a layer in a test case. The first block of fields
+  * describe the layer properties: geometry, vertical ordering, etc. The `compat`
+  * field describes which hardware planes the layer is compatible with. The
+- * `result` field describes the expected hardware plane returned by libliftoff.
++ * `allowed` field, if not empty, restricts the layer to these hardware planes.
++ * The `result` field describes the expected hardware plane returned by
++ * libliftoff.
+  */
+ struct test_layer {
+ 	int x, y, width, height;
+@@ -48,6 +50,7 @@ struct test_layer {
+ 	struct test_prop props[64];
+ 
+ 	struct test_plane *compat[64];
++	struct test_plane *allowed[64];
+ 	struct test_plane *result;
+ };
+ 
+@@ -133,6 +136,44 @@ static const struct test_case tests[] = {
+ 			},
+ 		},
+ 	},
++	{
++		.name = "allowed-planes",
++		.needs_composition = false,
++		.layers = {
++			{
++				.width = 1920,
++				.height = 1080,
++				.compat = { PRIMARY_PLANE },
++				.result = PRIMARY_PLANE,
++			},
++			{
++				.width = 100,
++				.height = 100,
++				.compat = FIRST_2_SECONDARY_PLANES,
++				.allowed = { OVERLAY_PLANE },
++				.result = OVERLAY_PLANE,
++			},
++		},
++	},
++	{
++		.name = "allowed-planes-fail",
++		.needs_composition = true,
++		.layers = {
++			{
++				.width = 1920,
++				.height = 1080,
++				.compat = { PRIMARY_PLANE },
++				.result = PRIMARY_PLANE,
++			},
++			{
++				.width = 100,
++				.height = 100,
++				.compat = { CURSOR_PLANE },
++				.allowed = { OVERLAY_PLANE },
++				.result = NULL,
++			},
++		},
++	},
+ 	{
+ 		.name = "zero-fb-id-fail",
+ 		.needs_composition = false,
+@@ -759,6 +800,7 @@ run_test(const struct test_case *test)
+ 	bool ok;
+ 	int ret;
+ 	uint32_t plane_id;
++	uint32_t allowed_planes[64];
+ 
+ 	liftoff_mock_require_primary_plane = true;
+ 
+@@ -800,6 +842,18 @@ run_test(const struct test_case *test)
+ 			liftoff_mock_plane_add_compatible_layer(mock_plane,
+ 								layers[i]);
+ 		}
++
++		len = sizeof(test_layer->allowed) /
++		      sizeof(test_layer->allowed[0]);
++		for (j = 0; j < len && test_layer->allowed[j] != NULL; j++) {
++			mock_plane = mock_planes[test_layer->allowed[j] -
++						 test_setup];
++			allowed_planes[j] =
++				liftoff_mock_plane_get_id(mock_plane);
++		}
++		ret = liftoff_layer_set_allowed_planes(layers[i],
++						       allowed_planes, j);
++		assert(ret == 0);
+ 	}
+ 
+ 	req = drmModeAtomicAlloc();
+diff --git a/test/test_dynamic.c b/test/test_dynamic.c
+index 8c1049d..d3a0bea 100644
+--- a/test/test_dynamic.c
++++ b/test/test_dynamic.c
+@@ -353,6 +353,60 @@ run_change_fb_damage_clips(struct context *ctx)
+ 	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
+ }
+ 
++static void
++run_same_allowed_planes(struct context *ctx)
++{
++	uint32_t plane_id;
++
++	plane_id = liftoff_mock_plane_get_id(ctx->mock_plane);
++	liftoff_layer_set_allowed_planes(ctx->layer, &plane_id, 1);
++
++	first_commit(ctx);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++
++	liftoff_layer_set_allowed_planes(ctx->layer, &plane_id, 1);
++
++	second_commit(ctx, true);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++}
++
++static void
++run_change_allowed_planes(struct context *ctx)
++{
++	uint32_t plane_id;
++
++	first_commit(ctx);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++
++	plane_id = liftoff_mock_plane_get_id(ctx->mock_plane);
++	liftoff_layer_set_allowed_planes(ctx->layer, &plane_id, 1);
++
++	second_commit(ctx, false);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++}
++
++static void
++run_disallow_allowed_plane(struct context *ctx)
++{
++	uint32_t plane_id;
++
++	first_commit(ctx);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++
++	/* No plane has this ID, so the layer loses its plane */
++	plane_id = UINT32_MAX;
++	liftoff_layer_set_allowed_planes(ctx->layer, &plane_id, 1);
++
++	second_commit(ctx, false);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == NULL);
++	assert(liftoff_layer_needs_composition(ctx->layer));
++
++	liftoff_layer_set_allowed_planes(ctx->layer, NULL, 0);
++
++	second_commit(ctx, false);
++	assert(liftoff_mock_plane_get_layer(ctx->mock_plane) == ctx->layer);
++}
++
+ static const struct test_case tests[] = {
+ 	{ .name = "same", .run = run_same },
+ 	{ .name = "change-fb", .run = run_change_fb },
+@@ -371,6 +425,9 @@ static const struct test_case tests[] = {
+ 	{ .name = "unset-alpha-to-transparent", .run = run_unset_alpha_to_transparent },
+ 	{ .name = "change-in-fence-fd", .run = run_change_in_fence_fd },
+ 	{ .name = "change-fb-damage-clips", .run = run_change_fb_damage_clips },
++	{ .name = "same-allowed-planes", .run = run_same_allowed_planes },
++	{ .name = "change-allowed-planes", .run = run_change_allowed_planes },
++	{ .name = "disallow-allowed-plane", .run = run_disallow_allowed_plane },
+ };
+ 
+ static void
+-- 
+GitLab
+

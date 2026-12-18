@@ -7,12 +7,16 @@
 
 Name:           libliftoff
 Version:        0.5.0
-Release:        1
+Release:        2
 Summary:        Lightweight KMS plane library
 Group:          System/Libraries
 License:        MIT
 URL:            https://gitlab.freedesktop.org/emersion/libliftoff/
 Source0:        https://gitlab.freedesktop.org/emersion/libliftoff/-/archive/v%{version}/%{name}-v%{version}.tar.bz2
+
+# Add patch to make gamescope compile. Waiting for merge.
+# More details here: https://github.com/ValveSoftware/gamescope/commit/c2ab4e9cd09d71ea46a0de3c096e284309ec93f7
+Patch0:		https://gitlab.freedesktop.org/matte-schwartz/libliftoff/-/commit/95b9f0a33fdefd1fd47cd364a3588482992cecf6.patch
 
 BuildRequires:  meson
 BuildRequires:  ninja
